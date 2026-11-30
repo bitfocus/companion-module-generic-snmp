@@ -204,3 +204,11 @@ export const generateEngineId = (enterpriseOid = 63849): string => {
 
 	return Buffer.concat([enterpriseBytes, formatByte, randomBytesSeq]).toString('hex')
 }
+
+/**
+ * OIDs per GET request. A poll with connection variables on requests every cached OID,
+ * and after walking a vendor subtree that can be over 10,000. In one request that
+ * exceeded the largest UDP datagram (EMSGSIZE). 25 keeps a request near 600 bytes and
+ * leaves room in the response for values, under the 1.5-8KB many agents allow.
+ */
+export const GET_BATCH_SIZE = 25
