@@ -1,6 +1,6 @@
 {
   "name": "generic-snmp",
-  "version": "3.2.1",
+  "version": "3.2.2",
   "main": "dist/index.js",
   "type": "module",
   "scripts": {
@@ -14,31 +14,32 @@
     "lint": "run lint:raw .",
     "test": "vitest --run",
     "test:coverage": "vitest run --coverage",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "test:types": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@companion-module/base": "~2.2.1",
-    "es-toolkit": "^1.52.0",
-    "net-snmp": "^3.29.1",
-    "p-queue": "^9.3.3"
+    "@companion-module/base": "~2.2.2",
+    "es-toolkit": "^1.53.2",
+    "net-snmp": "^3.29.3",
+    "p-queue": "^10.0.0"
   },
   "devDependencies": {
-    "@companion-module/tools": "^3.1.1",
+    "@companion-module/tools": "^3.2.1",
     "@types/net-snmp": "^3.23.0",
-    "@types/node": "^26.6.4",
-    "@vitest/coverage-v8": "5.0.3",
-    "eslint": "^10.12.0",
+    "@types/node": "^26.6.11",
+    "@vitest/coverage-v8": "5.1.2",
+    "eslint": "^10.15.0",
     "husky": "^9.1.7",
-    "lint-staged": "17.6.0",
-    "prettier": "^3.9.9",
-    "rimraf": "^6.1.3",
+    "lint-staged": "17.6.2",
+    "prettier": "^3.10.1",
+    "rimraf": "^6.1.4",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.71.1",
-    "vite": "^8.3.3",
-    "vitest": "^5.0.3"
+    "typescript-eslint": "^8.74.0",
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2"
   },
   "engines": {
-    "node": "^26.5"
+    "node": "^26.13"
   },
   "license": "MIT",
   "lint-staged": {

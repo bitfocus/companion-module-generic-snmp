@@ -827,3 +827,135 @@ describe('connection variable values', () => {
 		expect(instance.setVariableValues).not.toHaveBeenCalled()
 	})
 })
+
+// ---------------------------------------------------------------------------
+// pollOids logging across a reset
+// ---------------------------------------------------------------------------
+
+describe('pollOids logging', () => {
+	let instance: Generic_SNMP
+	let session: ReturnType<typeof makeMockSession>
+
+	beforeEach(() => {
+		instance = makeInstance()
+		;(instance as any).config = { ...BASE_CONFIG, interval: 0 }
+		;(instance as any).secrets = BASE_SECRETS
+		session = makeMockSession()
+		;(instance as any).session = session
+		instance.oidTracker.addToPollGroup('1.3.6.1.2.1.1.5.0', 'feedback-1')
+	})
+
+	// p-queue 10 rejects the tasks clear() removes, where 9.x left their promises
+	// unsettled. Without the generation guard a config change mid-poll logs
+	// "Poll failed: The queue was cleared", which reads as a device fault.
+	it('does not warn when a reset clears the queue mid-poll', async () => {
+		// occupy the queue's single slot so the poll's own request stays waiting
+		const blocker = (instance as any).snmpQueue.add(async () => new Promise(() => {}))
+		blocker.catch(() => {})
+
+		const poll = (instance as any).pollOids()
+		await new Promise((r) => setImmediate(r))
+		;(instance as any).resetConnectionState()
+		await poll
+
+		expect(session.get).not.toHaveBeenCalled()
+		const warnings = (instance.log as any).mock.calls.filter(
+			(c: unknown[]) => c[0] === 'warn' && String(c[1]).includes('Poll failed'),
+		)
+		expect(warnings).toStrictEqual([])
+	})
+
+	it('still warns when a poll genuinely fails', async () => {
+		session.get.mockImplementation((_oids: string[], cb: (e: Error | null) => void) => cb(new Error('timeout')))
+		await (instance as any).pollOids()
+
+		const warnings = (instance.log as any).mock.calls.filter(
+			(c: unknown[]) => c[0] === 'warn' && String(c[1]).includes('Poll failed'),
+		)
+		expect(warnings).toHaveLength(1)
+		expect(String(warnings[0][1])).toContain('timeout')
+	})
+})
+
+// ---------------------------------------------------------------------------
+// init and configUpdated do not wait for the walk
+// ---------------------------------------------------------------------------
+
+// Companion gives init 10s over IPC and treats a late reply as a failed init,
+// stopping the process. v3.2.1 awaited the walk in init, so an agent that did not
+// answer the walk (5s x 2 tries) restarted the connection every minute:
+//   Walking 1.3.6.1.4.1.26560...
+//   System: Failed to init: Error: Call timed out
+//   Walk failed - Request timed out
+//   System: ** Process stopped **
+describe('init and configUpdated do not wait for the walk', () => {
+	const WALK_OID = '1.3.6.1.4.1.26560'
+	const POLL_OID = '1.3.6.1.2.1.1.5.0'
+	let instance: Generic_SNMP
+	let session: ReturnType<typeof makeMockSession>
+	let finishWalk: ((error: Error | null) => void) | undefined
+
+	beforeEach(() => {
+		finishWalk = undefined
+		session = makeMockSession()
+		// never answers until the test says so, like an agent timing out
+		session.walk.mockImplementation((_oid: string, _feedCb: unknown, doneCb: (error: Error | null) => void) => {
+			finishWalk = doneCb
+		})
+		session.get.mockImplementation((_oids: string[], cb: (e: Error | null, v: snmp.Varbind[]) => void) => cb(null, []))
+		vi.spyOn(snmp, 'createSession').mockReturnValue(session as unknown as snmp.Session)
+		instance = makeInstance()
+		instance.oidTracker.addToPollGroup(POLL_OID, 'feedback-1')
+	})
+
+	afterEach(async () => {
+		await instance.destroy()
+		vi.restoreAllMocks()
+	})
+
+	/** Resolves to 'resolved' if the call settles before the walk is answered */
+	async function settlesWhileWalking(call: Promise<void>): Promise<string> {
+		const result = await Promise.race([
+			call.then(() => 'resolved'),
+			vi
+				.waitFor(() => expect(finishWalk).toBeDefined())
+				.then(async () => new Promise<string>((r) => setTimeout(() => r('still waiting'), 50))),
+		])
+		await vi.waitFor(() =>
+			expect(session.walk).toHaveBeenCalledWith(WALK_OID, expect.any(Function), expect.any(Function)),
+		)
+		return result
+	}
+
+	it('init resolves while the walk is still waiting on the agent', async () => {
+		const result = await settlesWhileWalking(
+			instance.init({ ...BASE_CONFIG, walk: WALK_OID, interval: 1 } as any, true, BASE_SECRETS),
+		)
+		expect(result).toBe('resolved')
+	})
+
+	it('configUpdated resolves while the walk is still waiting on the agent', async () => {
+		await instance.init({ ...BASE_CONFIG } as any, true, BASE_SECRETS)
+		const result = await settlesWhileWalking(
+			instance.configUpdated({ ...BASE_CONFIG, walk: WALK_OID, interval: 1 } as any, BASE_SECRETS),
+		)
+		expect(result).toBe('resolved')
+	})
+
+	it('starts polling only once the walk has finished', async () => {
+		await instance.init({ ...BASE_CONFIG, walk: WALK_OID, interval: 1 } as any, true, BASE_SECRETS)
+		await vi.waitFor(() => expect(finishWalk).toBeDefined())
+		expect(session.get).not.toHaveBeenCalled()
+
+		finishWalk!(null)
+		await vi.waitFor(() => expect(session.get).toHaveBeenCalledWith([POLL_OID], expect.any(Function)))
+	})
+
+	it('still logs a walk that fails after init has returned', async () => {
+		await instance.init({ ...BASE_CONFIG, walk: WALK_OID } as any, true, BASE_SECRETS)
+		await vi.waitFor(() => expect(finishWalk).toBeDefined())
+
+		finishWalk!(new Error('Request timed out'))
+		await vi.waitFor(() => expect(instance.log).toHaveBeenCalledWith('warn', 'Walk failed - Request timed out'))
+	})
+})

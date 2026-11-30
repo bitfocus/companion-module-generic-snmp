@@ -58,14 +58,9 @@ export default class Generic_SNMP extends InstanceBase<ModuleTypes> implements I
 	}
 
 	public async init(config: ModuleConfig, _isFirstInit: boolean, secrets: ModuleSecrets): Promise<void> {
-		this.config = config
-		this.secrets = secrets
-		this.updateActions()
-		this.updateFeedbacks()
-		this.updateVariableDefinitions()
-
 		await this.setAgentAddress()
-		await this.initializeConnection()
+		// the reset configUpdated starts with has nothing to clear yet, and is safe to run
+		await this.configUpdated(config, secrets)
 	}
 
 	public async configUpdated(config: ModuleConfig, secrets: ModuleSecrets): Promise<void> {
@@ -129,6 +124,12 @@ export default class Generic_SNMP extends InstanceBase<ModuleTypes> implements I
 	/**
 	 * Initialize SNMP agent connection, trap listener, and polling
 	 *
+	 * Resolves once the session and trap listener are up. The walks and the first poll
+	 * carry on in the background: Companion gives init 10 seconds and updateConfig its
+	 * default IPC timeout, and treats a late reply as a failed init, stopping the
+	 * process. A walk of a large subtree, or of an agent that does not answer, takes
+	 * longer than that (one timed out request alone is 5s x 2 tries), so awaiting it
+	 * here left the connection restarting every minute.
 	 */
 	private async initializeConnection(): Promise<void> {
 		const generation = this.pollGeneration
@@ -143,6 +144,21 @@ export default class Generic_SNMP extends InstanceBase<ModuleTypes> implements I
 			}
 			if (generation !== this.pollGeneration) return
 		}
+
+		this.walkThenPoll(generation).catch((err) => {
+			if (generation === this.pollGeneration)
+				this.log('error', `Walk and poll failed: ${err instanceof Error ? err.message : String(err)}`)
+		})
+	}
+
+	/**
+	 * Walks each configured OID in turn, then starts polling. Not awaited by
+	 * initializeConnection, see there for why.
+	 *
+	 * @param generation - the poll generation initializeConnection started under; a
+	 * config change or destroy bumps it, and this stops at the next check
+	 */
+	private async walkThenPoll(generation: number): Promise<void> {
 		if (this.config.walk) {
 			const walkPaths = this.config.walk.split(',').map((oid) => oid.trim())
 			for (const oid of walkPaths) {
@@ -152,7 +168,10 @@ export default class Generic_SNMP extends InstanceBase<ModuleTypes> implements I
 					await this.walk(oid)
 					this.log('info', `Walk of ${oid} complete!`)
 				} catch (err) {
-					this.log('warn', `Walk failed - ${err instanceof Error ? err.message : String(err)}`)
+					// As in pollOids: a cleared queue rejects this walk when the config
+					// changes mid-walk, which is not a failure worth warning about
+					if (generation === this.pollGeneration)
+						this.log('warn', `Walk failed - ${err instanceof Error ? err.message : String(err)}`)
 				}
 			}
 		}
@@ -644,7 +663,12 @@ export default class Generic_SNMP extends InstanceBase<ModuleTypes> implements I
 			try {
 				await this.getOid(oids)
 			} catch (err) {
-				this.log('warn', `Poll failed: ${err instanceof Error ? err.message : String(err)}`)
+				// p-queue 10 rejects the waiting tasks that clear() removes, so a poll in
+				// flight when configUpdated() or destroy() runs lands here. That is
+				// deliberate teardown, not a device failure, and the generation bump is
+				// what tells them apart. On 9.x those promises never settled at all.
+				if (generation === this.pollGeneration)
+					this.log('warn', `Poll failed: ${err instanceof Error ? err.message : String(err)}`)
 			}
 		}
 
