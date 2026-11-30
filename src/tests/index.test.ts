@@ -39,6 +39,7 @@ vi.mock('dns', () => ({
 }))
 
 import Generic_SNMP from '../index.js'
+import { GET_BATCH_SIZE } from '../oidUtils.js'
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -309,6 +310,137 @@ describe('getOid', () => {
 	it('rejects when the session is null', async () => {
 		;(instance as any).session = null
 		await expect(instance.getOid(['1.3.6.1.1'])).rejects.toThrow(/session not initialized/)
+	})
+
+	// A poll with connection variables on requests every cached OID. A user's walk of a
+	// vendor subtree cached 11,529, and as one GET that failed every poll with
+	// "send EMSGSIZE": the request was larger than a UDP datagram can be.
+	describe('in batches', () => {
+		const oidList = (n: number) => Array.from({ length: n }, (_, i) => `1.3.6.1.4.1.26560.1.${i + 1}`)
+		const namedError = (name: string, message: string) => Object.assign(new Error(message), { name })
+		type GetCb = (err: Error | null, varbinds: snmp.Varbind[]) => void
+
+		it(`sends at most ${GET_BATCH_SIZE} OIDs per request, in order, and caches them all`, async () => {
+			session.get.mockImplementation((oids: string[], cb: GetCb) =>
+				cb(
+					null,
+					oids.map((oid) => makeVarbind(oid, snmp.ObjectType.Integer, 1)),
+				),
+			)
+			const oids = oidList(GET_BATCH_SIZE * 2 + 10)
+			await instance.getOid(oids)
+
+			expect(session.get.mock.calls.map((c) => c[0])).toStrictEqual([
+				oids.slice(0, GET_BATCH_SIZE),
+				oids.slice(GET_BATCH_SIZE, GET_BATCH_SIZE * 2),
+				oids.slice(GET_BATCH_SIZE * 2),
+			])
+			expect(instance.oidValues.size).toBe(oids.length)
+		})
+
+		it('still requests the other batches when the agent refuses one', async () => {
+			let call = 0
+			session.get.mockImplementation((oids: string[], cb: GetCb) => {
+				if (call++ === 1) return cb(namedError('RequestFailedError', 'GenErr'), [])
+				cb(
+					null,
+					oids.map((oid) => makeVarbind(oid, snmp.ObjectType.Integer, 1)),
+				)
+			})
+			const oids = oidList(GET_BATCH_SIZE * 3)
+
+			await expect(instance.getOid(oids)).rejects.toThrow('1 of 3 GET requests failed, first: GenErr')
+			expect(session.get).toHaveBeenCalledTimes(3)
+			expect(instance.oidValues.size).toBe(GET_BATCH_SIZE * 2)
+		})
+
+		describe('when the reply is too big for the agent', () => {
+			const tooBig = () =>
+				Object.assign(namedError('RequestFailedError', 'TooBig (in response to request)'), {
+					status: snmp.ErrorStatus.TooBig,
+				})
+
+			it('asks again in halves until the replies fit, keeping the OIDs in order', async () => {
+				// an agent that can only fit 10 values in a reply
+				session.get.mockImplementation((oids: string[], cb: GetCb) => {
+					if (oids.length > 10) return cb(tooBig(), [])
+					cb(
+						null,
+						oids.map((oid) => makeVarbind(oid, snmp.ObjectType.Integer, 1)),
+					)
+				})
+				const oids = oidList(GET_BATCH_SIZE)
+				await instance.getOid(oids)
+
+				const sizes = session.get.mock.calls.map((c) => c[0].length)
+				expect(sizes).toStrictEqual([25, 13, 7, 6, 12, 6, 6])
+				const answered = session.get.mock.calls.map((c) => c[0]).filter((batch) => batch.length <= 10)
+				expect(answered.flat()).toStrictEqual(oids)
+				expect(instance.oidValues.size).toBe(oids.length)
+			})
+
+			it('gives up on an OID whose value alone is too big, rather than retrying it for ever', async () => {
+				const error = tooBig()
+				session.get.mockImplementation((_oids: string[], cb: GetCb) => cb(error, []))
+
+				await expect(instance.getOid(oidList(1))).rejects.toBe(error)
+				expect(session.get).toHaveBeenCalledTimes(1)
+			})
+
+			it('counts each OID it gave up on, and the requests it took', async () => {
+				session.get.mockImplementation((_oids: string[], cb: GetCb) => cb(tooBig(), []))
+
+				await expect(instance.getOid(oidList(2))).rejects.toThrow('2 of 3 GET requests failed, first: TooBig')
+			})
+		})
+
+		it('stops at a timeout rather than waiting out every remaining batch', async () => {
+			const timeout = namedError('RequestTimedOutError', 'Request timed out')
+			session.get.mockImplementation((_oids: string[], cb: GetCb) => cb(timeout, []))
+
+			await expect(instance.getOid(oidList(GET_BATCH_SIZE * 3))).rejects.toBe(timeout)
+			expect(session.get).toHaveBeenCalledTimes(1)
+		})
+
+		it('throws the error itself when every OID fits in one request', async () => {
+			const refused = namedError('RequestFailedError', 'NoSuchName')
+			session.get.mockImplementation((_oids: string[], cb: GetCb) => cb(refused, []))
+
+			await expect(instance.getOid(oidList(3))).rejects.toBe(refused)
+		})
+
+		it('lets an action request in between batches, not after the whole poll', async () => {
+			const pending: GetCb[] = []
+			session.get.mockImplementation((_oids: string[], cb: GetCb) => pending.push(cb))
+			const poll = instance.getOid(oidList(GET_BATCH_SIZE * 3))
+			await vi.waitFor(() => expect(pending).toHaveLength(1))
+
+			const action = instance.getOid(['1.3.6.1.2.1.1.5.0'])
+			pending.shift()!(null, [])
+			await vi.waitFor(() => expect(pending).toHaveLength(1))
+			expect(session.get.mock.calls[1][0]).toStrictEqual(['1.3.6.1.2.1.1.5.0'])
+
+			while (pending.length > 0 || session.get.mock.calls.length < 4) {
+				await vi.waitFor(() => expect(pending.length).toBeGreaterThan(0))
+				pending.shift()!(null, [])
+			}
+			await Promise.all([poll, action])
+			expect(session.get).toHaveBeenCalledTimes(4)
+		})
+
+		it('sends no further batches once a config change clears the queue', async () => {
+			const pending: GetCb[] = []
+			session.get.mockImplementation((_oids: string[], cb: GetCb) => pending.push(cb))
+			const poll = instance.getOid(oidList(GET_BATCH_SIZE * 3))
+			await vi.waitFor(() => expect(pending).toHaveLength(1))
+
+			// the batch already on the wire finishes, and the next is never queued
+			;(instance as any).resetConnectionState()
+			pending.shift()!(null, [])
+			await expect(poll).rejects.toThrow()
+			await new Promise((r) => setTimeout(r, 30))
+			expect(session.get).toHaveBeenCalledTimes(1)
+		})
 	})
 })
 

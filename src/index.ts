@@ -18,8 +18,8 @@ import { StatusManager } from './status.js'
 import type { InstanceBaseExt, ModuleTypes } from './types.js'
 import { SharedUDPSocketWrapper } from './wrapper.js'
 import { FeedbackOidTracker } from './oidtracker.js'
-import { trimOid, isValidSnmpOid, validateVarbinds } from './oidUtils.js'
-import { throttle, debounce } from 'es-toolkit'
+import { trimOid, isValidSnmpOid, validateVarbinds, GET_BATCH_SIZE } from './oidUtils.js'
+import { throttle, debounce, chunk } from 'es-toolkit'
 import dns from 'dns'
 import os from 'os'
 
@@ -476,11 +476,12 @@ export default class Generic_SNMP extends InstanceBase<ModuleTypes> implements I
 	}
 
 	/**
-	 * Get an SNMP OID value from the target device
+	 * Get SNMP OID values from the target device, {@link GET_BATCH_SIZE} per request
 	 *
 	 * @param oids - The SNMP OIDs to get
 	 * @param signal - Optional AbortSignal to drop the request from the queue
-	 * @throws If the OID is invalid or the SNMP get operation fails
+	 * @throws The first error if every OID fitted in one request, the abort or timeout that
+	 *   stopped the remaining requests, or else an error counting the requests that failed
 	 */
 
 	public async getOid(oids: string[], signal?: AbortSignal): Promise<void> {
@@ -495,6 +496,56 @@ export default class Generic_SNMP extends InstanceBase<ModuleTypes> implements I
 		}, [])
 
 		if (oids.length === 0) return
+
+		const generation = this.pollGeneration
+		const pending = chunk(oids, GET_BATCH_SIZE)
+		const failures: unknown[] = []
+		let requests = 0
+		while (pending.length > 0) {
+			const batch = pending.shift()!
+			// Each batch is queued only once the last is done, so clear() drops at most the
+			// one waiting. Without this a config change mid-poll would carry on sending the
+			// old config's OIDs through the new session.
+			if (generation !== this.pollGeneration) throw new DOMException('The connection was reset', 'AbortError')
+			requests++
+			try {
+				await this.getOidBatch(batch, signal)
+			} catch (err) {
+				// An abort or a cleared queue means the result is no longer wanted, and a
+				// timeout means the agent is not answering: another 5s x 2 tries for each
+				// remaining batch would hold a poll of 10,000 OIDs for over an hour.
+				if (!(err instanceof Error) || err.name === 'AbortError' || err.name === 'RequestTimedOutError') throw err
+				// The reply would not fit in the agent's message size limit. Ask again in
+				// halves, next in line so the OIDs stay in order, down to one OID a request
+				if (isTooBig(err) && batch.length > 1) {
+					const half = Math.ceil(batch.length / 2)
+					if (this.config.verbose)
+						this.log(
+							'debug',
+							`Reply to ${batch.length} OIDs was too big, retrying as ${half} and ${batch.length - half}`,
+						)
+					pending.unshift(batch.slice(0, half), batch.slice(half))
+					continue
+				}
+				// Anything else is the agent refusing this batch, so carry on with the rest
+				failures.push(err)
+			}
+		}
+
+		if (failures.length === 0) return
+		if (requests === 1) throw failures[0]
+		const first = failures[0] instanceof Error ? failures[0].message : String(failures[0])
+		throw new Error(`${failures.length} of ${requests} GET requests failed, first: ${first}`, {
+			cause: failures[0],
+		})
+	}
+
+	/**
+	 * One GET request, small enough to fit in a datagram. Queued separately from the
+	 * other batches, so an action's request waits behind one batch rather than a whole
+	 * poll.
+	 */
+	private async getOidBatch(oids: string[], signal?: AbortSignal): Promise<void> {
 		return await this.snmpQueue.add(
 			async () => {
 				return new Promise<void>((resolve, reject) => {
@@ -752,4 +803,11 @@ export default class Generic_SNMP extends InstanceBase<ModuleTypes> implements I
 		this.updateActions()
 		this.updateFeedbacks()
 	}, 1000)
+}
+
+/** The agent's reply would have exceeded its maximum message size (SNMP error status tooBig) */
+function isTooBig(err: Error): boolean {
+	return (
+		err.name === 'RequestFailedError' && (err as Partial<snmp.RequestFailedError>).status === snmp.ErrorStatus.TooBig
+	)
 }
