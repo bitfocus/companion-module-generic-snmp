@@ -406,23 +406,13 @@ export default class Generic_SNMP extends InstanceBase<ModuleTypes> implements I
 	 */
 
 	private handleVarbind(varbind: snmp.Varbind, index: number): void {
+		// NoSuchObject, NoSuchInstance or EndOfMibView: SNMPv2's way of saying this one
+		// OID does not exist, while still answering the rest of the request
 		if (snmp.isVarbindError(varbind)) {
-			this.log('warn', snmp.varbindError(varbind))
+			this.dropOid(varbind.oid, snmp.varbindError(varbind))
 			return
 		}
 		if ('value' in varbind && 'type' in varbind && varbind.type !== undefined) {
-			if (
-				varbind.type == snmp.ObjectType.NoSuchObject ||
-				varbind.type == snmp.ObjectType.EndOfMibView ||
-				varbind.type == snmp.ObjectType.NoSuchInstance
-			) {
-				// We don't want to cache these value types
-				this.log(
-					'debug',
-					`VarBind [${index}] OID: ${varbind.oid} type: ${snmp.ObjectType[varbind.type]}\nNot caching varbind`,
-				)
-				return
-			}
 			this.log(
 				'info',
 				`VarBind [${index}] OID: ${varbind.oid} type: ${snmp.ObjectType[varbind.type]} value: ${varbind.value}`,
@@ -440,6 +430,31 @@ export default class Generic_SNMP extends InstanceBase<ModuleTypes> implements I
 			this.oidTracker.getFeedbackIdsForOid(varbind.oid).forEach((id) => this.feedbackIdsToCheck.add(id))
 			if (this.feedbackIdsToCheck.size > 0) this.throttledFeedbackIdCheck()
 		}
+	}
+
+	/**
+	 * Forgets an OID the agent says does not exist. Rows of dynamic tables, such as
+	 * tcpConnTable, come and go, and a walk caches whatever was there at the time.
+	 *
+	 * Removing it from the cache stops it being polled, and removes its connection
+	 * variable. An OID a feedback watches is still polled, and is cached again if the
+	 * agent answers for it later.
+	 *
+	 * @param oid - the OID to forget
+	 * @param reason - what the agent said, for the log
+	 */
+	private dropOid(oid: string, reason: string): void {
+		if (!this.oidValues.delete(oid)) {
+			// not cached, so a feedback watching it: this repeats every poll, keep it quiet
+			if (this.config.verbose) this.log('debug', `${reason}, not caching`)
+			return
+		}
+		this.log('info', `${reason}, the agent no longer has it, dropped from the cache`)
+		this.variableOidsToUpdate.delete(oid)
+		this.debouncedUpdateDefinitions()
+		if (this.config.variables) this.debouncedUpdateVariableDefinitions()
+		this.oidTracker.getFeedbackIdsForOid(oid).forEach((id) => this.feedbackIdsToCheck.add(id))
+		if (this.feedbackIdsToCheck.size > 0) this.throttledFeedbackIdCheck()
 	}
 
 	/**
@@ -525,6 +540,15 @@ export default class Generic_SNMP extends InstanceBase<ModuleTypes> implements I
 							`Reply to ${batch.length} OIDs was too big, retrying as ${half} and ${batch.length - half}`,
 						)
 					pending.unshift(batch.slice(0, half), batch.slice(half))
+					continue
+				}
+				// SNMPv1 refuses the whole request when one OID does not exist, naming it.
+				// Drop that one and ask again for the rest, so they still get their values
+				const missing = noSuchNameOid(err)
+				if (missing !== undefined && batch.includes(missing)) {
+					this.dropOid(missing, err.message)
+					const rest = batch.filter((oid) => oid !== missing)
+					if (rest.length > 0) pending.unshift(rest)
 					continue
 				}
 				// Anything else is the agent refusing this batch, so carry on with the rest
@@ -810,4 +834,16 @@ function isTooBig(err: Error): boolean {
 	return (
 		err.name === 'RequestFailedError' && (err as Partial<snmp.RequestFailedError>).status === snmp.ErrorStatus.TooBig
 	)
+}
+
+/**
+ * The OID an SNMPv1 noSuchName error names, if it names one. net-snmp puts it only in
+ * the message, as `NoSuchName: <oid>`, and leaves it off when the agent gave no error
+ * index.
+ */
+function noSuchNameOid(err: Error): string | undefined {
+	if (err.name !== 'RequestFailedError') return undefined
+	if ((err as Partial<snmp.RequestFailedError>).status !== snmp.ErrorStatus.NoSuchName) return undefined
+	const prefix = 'NoSuchName: '
+	return err.message.startsWith(prefix) ? err.message.slice(prefix.length) : undefined
 }

@@ -193,12 +193,48 @@ describe('handleVarbind', () => {
 		expect((instance as any).feedbackIdsToCheck.size).toBe(0)
 	})
 
-	it('logs a warning for a varbind error', () => {
-		const errorVarbind = { oid: '1.3.6.1.1', type: snmp.ObjectType.NoSuchObject, value: null }
-		vi.spyOn(snmp, 'isVarbindError').mockReturnValueOnce(true)
-		vi.spyOn(snmp, 'varbindError').mockReturnValueOnce('some error')
-		handle(instance, errorVarbind)
-		expect(instance.log).toHaveBeenCalledWith('warn', 'some error')
+	// SNMPv2 answers the rest of a request and marks just the missing OID. Rows of
+	// dynamic tables vanish after a walk caches them, as a user's tcpConnTable rows did
+	describe('an OID the agent no longer has', () => {
+		const OID = '1.3.6.1.2.1.6.13.1.1.0.0.0.0.9000.0.0.0.0.0'
+
+		beforeEach(() => {
+			handle(instance, makeVarbind(OID, snmp.ObjectType.Integer, 2))
+			;(instance.log as any).mockClear()
+		})
+
+		it.each(['NoSuchInstance', 'NoSuchObject', 'EndOfMibView'] as const)(
+			'is dropped from the cache, so it is no longer polled, on %s',
+			(type) => {
+				handle(instance, makeVarbind(OID, snmp.ObjectType[type], null))
+				expect(instance.oidValues.has(OID)).toBe(false)
+				expect((instance as any).getOidsToPoll()).not.toContain(OID)
+			},
+		)
+
+		it('loses its connection variable', async () => {
+			;(instance as any).config = { ...BASE_CONFIG, variables: true }
+			handle(instance, makeVarbind(OID, snmp.ObjectType.NoSuchInstance, null))
+			await vi.advanceTimersByTimeAsync(500)
+			expect((instance.setVariableDefinitions as any).mock.lastCall[0]).not.toHaveProperty(OID)
+		})
+
+		it('rechecks the feedbacks watching it, and keeps polling it for them', () => {
+			instance.oidTracker.addFeedback('fb1', OID, true)
+			;(instance as any).feedbackIdsToCheck.clear()
+			handle(instance, makeVarbind(OID, snmp.ObjectType.NoSuchInstance, null))
+			expect((instance as any).feedbackIdsToCheck.has('fb1')).toBe(true)
+			expect((instance as any).getOidsToPoll()).toContain(OID)
+		})
+
+		it('is logged once, not on every poll after', () => {
+			handle(instance, makeVarbind(OID, snmp.ObjectType.NoSuchInstance, null))
+			handle(instance, makeVarbind(OID, snmp.ObjectType.NoSuchInstance, null))
+			const logged = (instance.log as any).mock.calls.filter((c: unknown[]) => c[0] !== 'debug')
+			expect(logged).toStrictEqual([
+				['info', `NoSuchInstance: ${OID}, the agent no longer has it, dropped from the cache`],
+			])
+		})
 	})
 })
 
@@ -391,6 +427,61 @@ describe('getOid', () => {
 				session.get.mockImplementation((_oids: string[], cb: GetCb) => cb(tooBig(), []))
 
 				await expect(instance.getOid(oidList(2))).rejects.toThrow('2 of 3 GET requests failed, first: TooBig')
+			})
+		})
+
+		// SNMPv1 has no per OID exception: one missing OID fails the whole request, naming
+		// it. Seen as "Poll failed: 16 of 461 GET requests failed, first: NoSuchName: ..."
+		describe('when SNMPv1 refuses a batch over one missing OID', () => {
+			const noSuchName = (oid?: string) =>
+				Object.assign(namedError('RequestFailedError', oid ? `NoSuchName: ${oid}` : 'NoSuchName'), {
+					status: snmp.ErrorStatus.NoSuchName,
+				})
+			/** An agent without the given OIDs, refusing a request naming the first it finds */
+			const agentWithout = (gone: string[]) => (oids: string[], cb: GetCb) => {
+				const missing = oids.find((oid) => gone.includes(oid))
+				if (missing) return cb(noSuchName(missing), [])
+				cb(
+					null,
+					oids.map((oid) => makeVarbind(oid, snmp.ObjectType.Integer, 1)),
+				)
+			}
+
+			it('drops the missing OIDs and still gets the rest of the batch', async () => {
+				const oids = oidList(GET_BATCH_SIZE * 2)
+				for (const oid of oids) instance.oidValues.set(oid, makeVarbind(oid, snmp.ObjectType.Integer, 0))
+				const gone = [oids[3], oids[17], oids[30]]
+				session.get.mockImplementation(agentWithout(gone))
+
+				await instance.getOid(oids)
+
+				expect(session.get).toHaveBeenCalledTimes(5)
+				expect([...instance.oidValues.keys()]).toStrictEqual(oids.filter((oid) => !gone.includes(oid)))
+				expect([...instance.oidValues.values()].every((v) => v.value === 1)).toBe(true)
+			})
+
+			it('makes no request for a batch whose only OID is missing', async () => {
+				const [oid] = oidList(1)
+				session.get.mockImplementation(agentWithout([oid]))
+
+				await instance.getOid([oid])
+				expect(session.get).toHaveBeenCalledTimes(1)
+			})
+
+			it('treats an error naming an OID outside the batch as a failure, not a retry', async () => {
+				const error = noSuchName('1.3.6.1.9.9.9')
+				session.get.mockImplementation((_oids: string[], cb: GetCb) => cb(error, []))
+
+				await expect(instance.getOid(oidList(3))).rejects.toBe(error)
+				expect(session.get).toHaveBeenCalledTimes(1)
+			})
+
+			it('treats an error naming no OID as a failure', async () => {
+				const error = noSuchName()
+				session.get.mockImplementation((_oids: string[], cb: GetCb) => cb(error, []))
+
+				await expect(instance.getOid(oidList(3))).rejects.toBe(error)
+				expect(session.get).toHaveBeenCalledTimes(1)
 			})
 		})
 
