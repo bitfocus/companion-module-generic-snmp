@@ -46,7 +46,7 @@ export default function (isDesSelected: boolean): SomeCompanionConfigField[] {
 			id: 'ip',
 			label: 'Agent Address',
 			width: 6,
-			regex: Regex.IP,
+			regex: Regex.IPV4,
 			default: '127.0.0.1',
 			minLength: 7,
 		},
