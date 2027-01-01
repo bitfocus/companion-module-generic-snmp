@@ -14,6 +14,7 @@ To configure this module you will need:
 6. Poll Interval - The poll interval for Get OID value actions with update enabled, and _all_ Get OID Value feedbacks.
 7. Walk OIDs - If populated, the agent will walk the MIB starting at the OIDs in this comma seperated list.
 8. Connection Variables - Create connection variables for all cached OIDs, they will be polled each interval. Compared to the OID Value feedback, `OctetString` and `Opaque` VarBind encoding is fixed to utf8 and numeric values have a fixed factor of 1.
+   - With a Poll Interval above 0 and Walk OIDs set, every OID discovered by the configured walk will be polled each interval, which may place excessive load on the SNMP agent.
 
 ### SNMP versions v1/v2c
 
@@ -66,6 +67,8 @@ You can perform the following actions with this module:
 - Set OID value to an OID
 - Set OID value to an Opaque
 - Walk MIB starting from OID
+  - With Connection Variables on and a Poll Interval above 0, every OID discovered by the walk will be polled each interval, which may place excessive load on the SNMP agent.
+  - Walks expected to take longer than 30s should be done in the module config, with Walk OIDs.
 
 ## Feedbacks
 

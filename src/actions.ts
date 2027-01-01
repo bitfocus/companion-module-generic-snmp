@@ -86,6 +86,8 @@ export type ActionSchema = {
 	[ActionId.WalkOID]: {
 		options: {
 			oid: string
+			hint_walk_poll_load: never
+			hint_walk_duration: never
 		}
 	}
 	[ActionId.TrapOrInform]: {
@@ -497,10 +499,28 @@ export default function (self: Generic_SNMP): CompanionActionDefinitions<ActionS
 
 	actionDefs[ActionId.WalkOID] = {
 		name: 'Walk MIB starting from OID',
+		executionTimeout: 30000,
 		options: [
 			{
 				...OidOption,
 				description: `Walk MIB from this OID. Returned Varbinds cached.`,
+			},
+			{
+				type: 'static-text',
+				id: 'hint_walk_poll_load',
+				label: 'Warning',
+				value:
+					'Every OID discovered by this walk will be polled each interval which may place excessive load on the SNMP agent.',
+				// Connection variables poll every cached OID. The definitions are rebuilt when the config changes
+				isVisibleExpression: `${Boolean(self.config.variables) && self.config.interval > 0}`,
+				disableAutoExpression: true,
+			},
+			{
+				type: 'static-text',
+				id: 'hint_walk_duration',
+				label: 'Note',
+				value: 'Walks expected to take longer than 30s should be done in the module config.',
+				disableAutoExpression: true,
 			},
 		],
 		callback: async ({ id, options }, context) => {
