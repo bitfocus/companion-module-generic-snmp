@@ -27,7 +27,11 @@ vi.mock('@companion-module/base', () => {
 })
 
 vi.mock('../configs.js', () => ({
-	default: () => [],
+	ConfigFields: [],
+	getPrivProtocolChoices: vi.fn((isDesSelected: boolean) => [
+		{ id: 'aes', label: 'AES' },
+		...(isDesSelected ? [{ id: 'des', label: 'DES' }] : []),
+	]),
 }))
 
 vi.mock('../actions.js', () => ({ default: () => ({}) }))
@@ -85,6 +89,36 @@ function makeMockSession() {
 		trap: vi.fn(),
 	}
 }
+
+// ---------------------------------------------------------------------------
+// handleConfigPanel
+// ---------------------------------------------------------------------------
+
+describe('handleConfigPanel', () => {
+	function makeContext() {
+		return { signal: new AbortController().signal, updateChoices: vi.fn(), updateText: vi.fn(), onButtonPress: vi.fn() }
+	}
+
+	// The static ConfigFields can't see the config, so a saved DES selection would have no choice to show
+	it('offers DES while the saved config has it selected', () => {
+		const instance = makeInstance()
+		instance.config = { ...BASE_CONFIG, privProtocol: 'des' } as any
+		const ctx = makeContext()
+		instance.handleConfigPanel(ctx)
+		expect(ctx.updateChoices).toHaveBeenCalledExactlyOnceWith('privProtocol', [
+			{ id: 'aes', label: 'AES' },
+			{ id: 'des', label: 'DES' },
+		])
+	})
+
+	it('leaves DES to the process when it is not selected', () => {
+		const instance = makeInstance()
+		instance.config = { ...BASE_CONFIG, privProtocol: 'aes' } as any
+		const ctx = makeContext()
+		instance.handleConfigPanel(ctx)
+		expect(ctx.updateChoices).toHaveBeenCalledExactlyOnceWith('privProtocol', [{ id: 'aes', label: 'AES' }])
+	})
+})
 
 // ---------------------------------------------------------------------------
 // getOidChoices

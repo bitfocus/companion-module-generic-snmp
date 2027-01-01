@@ -1,14 +1,14 @@
 import {
 	InstanceBase,
 	InstanceStatus,
-	SomeCompanionConfigField,
 	SharedUdpSocket,
+	type CompanionConfigPanelContext,
 	DropdownChoice,
 	createModuleLogger,
 } from '@companion-module/base'
 import snmp from 'net-snmp'
 import PQueue from 'p-queue'
-import GetConfigFields from './configs.js'
+import { ConfigFields, getPrivProtocolChoices } from './configs.js'
 import type { ModuleConfig, ModuleSecrets } from './configs.js'
 import UpdateActions from './actions.js'
 import UpdateFeedbacks, { FeedbackId } from './feedbacks.js'
@@ -23,7 +23,7 @@ import { throttle, debounce, chunk } from 'es-toolkit'
 import dns from 'dns'
 import os from 'os'
 
-export { UpgradeScripts }
+export { ConfigFields, UpgradeScripts }
 
 export default class Generic_SNMP extends InstanceBase<ModuleTypes> implements InstanceBaseExt {
 	public config!: ModuleConfig
@@ -183,8 +183,11 @@ export default class Generic_SNMP extends InstanceBase<ModuleTypes> implements I
 		}
 	}
 
-	public getConfigFields(): SomeCompanionConfigField[] {
-		return GetConfigFields(this.config?.privProtocol == 'des')
+	/**
+	 * The static ConfigFields can't know this connection's config, so offer DES here while it is selected
+	 */
+	public handleConfigPanel(ctx: CompanionConfigPanelContext<ModuleTypes>): void {
+		ctx.updateChoices('privProtocol', getPrivProtocolChoices(this.config?.privProtocol === 'des'))
 	}
 
 	private connectAgent(): void {

@@ -534,6 +534,29 @@ describe(`${ActionId.GetOID} subscribe`, () => {
 // WalkOID
 // ---------------------------------------------------------------------------
 
+describe(`${ActionId.WalkOID} hints`, () => {
+	function hint(config: Record<string, unknown>, id: string) {
+		const action = getAction(makeSelf({ config: { version: 'v2c', ...config } as any }), ActionId.WalkOID)
+		return action.options.find((o) => o.id === id) as any
+	}
+
+	// Connection variables poll every cached OID, including those the walk adds
+	it('warns of the poll load only with connection variables on and polling enabled', () => {
+		expect(hint({ variables: true, interval: 5 }, 'hint_walk_poll_load').isVisibleExpression).toBe('true')
+		expect(hint({ variables: false, interval: 5 }, 'hint_walk_poll_load').isVisibleExpression).toBe('false')
+		expect(hint({ variables: true, interval: 0 }, 'hint_walk_poll_load').isVisibleExpression).toBe('false')
+		// A config saved before the variables option existed must not put `undefined` in the expression
+		expect(hint({ interval: 5 }, 'hint_walk_poll_load').isVisibleExpression).toBe('false')
+	})
+
+	it('always notes that long walks belong in the module config', () => {
+		const note = hint({}, 'hint_walk_duration')
+		expect(note.type).toBe('static-text')
+		expect(note.value).toContain('longer than 30s')
+		expect(note.isVisibleExpression).toBeUndefined()
+	})
+})
+
 describe(`${ActionId.WalkOID} callback`, () => {
 	let self: ReturnType<typeof makeSelf>
 	beforeEach(() => {

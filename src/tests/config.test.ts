@@ -8,11 +8,26 @@ vi.mock('../oidUtils.js', () => ({
 	generateEngineId: vi.fn(() => 'aabbccdd05112233445566'),
 }))
 
-// Helper: import a fresh copy of the module so process.execArgv changes take effect
-async function loadConfig() {
+// Helper: import a fresh copy of the module so process.execArgv changes take effect. The fields are built when the
+// module loads, as they are when the connection's process starts
+async function loadModule() {
 	vi.resetModules()
-	const mod = await import('../configs.js')
-	return mod.default(false)
+	return await import('../configs.js')
+}
+
+async function loadConfig() {
+	return (await loadModule()).ConfigFields
+}
+
+/** Load the module with process.execArgv set, and put it back afterwards */
+async function loadModuleWith(execArgv: string[]) {
+	const original = process.execArgv
+	process.execArgv = execArgv
+	try {
+		return await loadModule()
+	} finally {
+		process.execArgv = original
+	}
 }
 
 afterEach(() => {
@@ -23,7 +38,7 @@ afterEach(() => {
 // Field inventory
 // ---------------------------------------------------------------------------
 
-describe('GetConfigFields', () => {
+describe('ConfigFields', () => {
 	it('returns an array of fields', async () => {
 		const fields = await loadConfig()
 		expect(Array.isArray(fields)).toBe(true)
@@ -238,6 +253,28 @@ describe('privProtocol DES option', () => {
 		process.execArgv = original
 	})
 
+	it('includes DES marked unavailable, without --openssl-legacy-provider, when DES is already selected', async () => {
+		const { getPrivProtocolChoices } = await loadModuleWith([])
+		expect(getPrivProtocolChoices(false).map((c) => c.id)).not.toContain('des')
+		expect(getPrivProtocolChoices(true).find((c) => c.id === 'des')?.label).toContain('[UNAVAILABLE]')
+	})
+
+	it('includes DES, not marked unavailable, with --openssl-legacy-provider, whether or not it is selected', async () => {
+		const { getPrivProtocolChoices } = await loadModuleWith(['--openssl-legacy-provider'])
+		for (const isDesSelected of [false, true]) {
+			const des = getPrivProtocolChoices(isDesSelected).filter((c) => c.id === 'des')
+			expect(des).toHaveLength(1)
+			expect(des[0].label).not.toContain('[UNAVAILABLE]')
+		}
+	})
+
+	// The static fields can't see whether DES is selected: the choices come from handleConfigPanel
+	it('has dynamic choices', async () => {
+		const fields = await loadConfig()
+		const field = fields.find((f) => f.id === 'privProtocol') as any
+		expect(field.dynamicChoices).toBe(true)
+	})
+
 	it('always includes aes, aes256b, and aes256r regardless of flag', async () => {
 		const fields = await loadConfig()
 		const field = fields.find((f) => f.id === 'privProtocol') as any
@@ -286,6 +323,20 @@ describe('isVisibleExpression', () => {
 		const fields = await loadConfig()
 		const field = fields.find((f) => f.id === 'privProtocol') as any
 		expect(field.isVisibleExpression).toContain('authPriv')
+	})
+
+	it('the walk poll load warning sits beneath variables, shown with variables, polling and a walk', async () => {
+		const fields = await loadConfig()
+		const index = fields.findIndex((f) => f.id === 'hint_walk_poll_load')
+		expect(fields[index - 1].id).toBe('variables')
+		const field = fields[index] as any
+		expect(field.type).toBe('static-text')
+		expect(field.value).toBe(
+			'Every OID discovered by the configured walk will be polled each interval which may place excessive load on the SNMP agent.',
+		)
+		expect(field.isVisibleExpression).toContain('$(options:variables)')
+		expect(field.isVisibleExpression).toContain('$(options:interval) > 0')
+		expect(field.isVisibleExpression).toContain('length($(options:walk)) > 0')
 	})
 
 	it('ip, port, version, traps, interval, verbose have no visibility expression', async () => {
